@@ -36,6 +36,10 @@ pub enum Action {
     OpenMihomoConfig,
     /// Drop every connection the kernel is proxying.
     CloseConnections,
+    /// Start the kernel this program knows, when none is running.
+    StartKernel,
+    /// Stop the running kernel without leaving the tray.
+    StopKernel,
     /// Restart the kernel process, keeping its own command line.
     RestartKernel,
     /// End the running kernel and start the one `tray.yml` describes.
@@ -213,6 +217,24 @@ impl Menu {
             Action::CloseConnections,
             false,
             ready,
+        );
+        // Starting and stopping are process work: neither needs a controller, and
+        // each is only reachable in the state it applies to. Without "start" a
+        // stop would be one-way, because `mihomo.auto_start` is consulted once,
+        // when the worker starts, not while the tray is running.
+        builder.item(
+            more_menu,
+            &messages.menu_start_kernel,
+            Action::StartKernel,
+            false,
+            !snapshot.kernel_running,
+        );
+        builder.item(
+            more_menu,
+            &messages.menu_stop_kernel,
+            Action::StopKernel,
+            false,
+            snapshot.kernel_running,
         );
         builder.item(
             more_menu,
@@ -923,6 +945,8 @@ mod tests {
                 messages.menu_open_mihomo_config.to_string(),
                 messages.menu_refresh_providers.to_string(),
                 messages.menu_close_connections.to_string(),
+                messages.menu_start_kernel.to_string(),
+                messages.menu_stop_kernel.to_string(),
                 messages.menu_restart_kernel.to_string(),
                 messages.menu_force_restart_kernel.to_string(),
             ]
@@ -931,6 +955,21 @@ mod tests {
             !labels(menu.handle).contains(&messages.menu_reload.to_string()),
             "reload config is a submenu entry now, not a root one"
         );
+
+        // The two process entries are only reachable in the state they apply to:
+        // with nothing running there is a kernel to start and none to stop.
+        let reachable = |menu: &Menu, action: &Action| {
+            let index = menu
+                .actions
+                .iter()
+                .position(|candidate| candidate == action)
+                .expect("the entry exists");
+            let submenu = find_submenu(menu.handle, &messages.menu_more);
+            (unsafe { GetMenuState(submenu, (ID_BASE + index) as u32, MF_BYCOMMAND) } & MF_GRAYED)
+                == 0
+        };
+        assert!(reachable(&menu, &Action::StartKernel));
+        assert!(!reachable(&menu, &Action::StopKernel));
 
         // Opening a config file needs neither a controller nor a kernel, so the
         // submenu stays reachable with neither and only the entries that do need
@@ -966,7 +1005,8 @@ mod tests {
                 // nothing to open — a state a real run reaches only when nothing
                 // could be named at all.
                 | Action::OpenMihomoConfig => assert!(grayed, "{action:?}"),
-                Action::ForceRestartKernel | Action::OpenConfig => {
+                Action::StartKernel => assert!(grayed, "a kernel is already running"),
+                Action::StopKernel | Action::ForceRestartKernel | Action::OpenConfig => {
                     assert!(!grayed, "{action:?}")
                 }
                 _ => {}

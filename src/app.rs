@@ -31,6 +31,10 @@ pub enum Command {
     Reload,
     /// Drop every connection the kernel is proxying.
     CloseConnections,
+    /// Start the kernel this program knows, when none is running.
+    StartKernel,
+    /// Stop the running kernel without leaving the tray.
+    StopKernel,
     /// Ask the kernel to restart itself through its own API.
     RestartKernel,
     /// End the running kernel and start the one `tray.yml` describes.
@@ -198,6 +202,10 @@ impl App {
             Action::Unfix(group) => self.send(Command::Unfix(group.clone())),
             Action::Reload => self.send(Command::Reload),
             Action::CloseConnections => self.send(Command::CloseConnections),
+            // Starting and stopping are process work: they need neither the
+            // controller nor the client that talks to it.
+            Action::StartKernel => self.send(Command::StartKernel),
+            Action::StopKernel => self.send(Command::StopKernel),
             Action::RestartKernel => self.send(Command::RestartKernel),
             // The kernel is replaced by this process, so nothing about it needs the
             // controller: the command runs even when none could be resolved.
@@ -608,9 +616,17 @@ fn spawn_worker(
 
 fn execute(worker: &mut Worker, command: &Command) -> Option<String> {
     // A restart replaces the client itself, so it cannot run behind a borrow of
-    // the client it replaces.
+    // the client it replaces. Starting and stopping replace it too — a stopped
+    // kernel's controller must not stay, and a started one has to be resolved
+    // again — so they run before it is borrowed.
     if matches!(command, Command::RestartKernel) {
         return restart_kernel(worker);
+    }
+    if matches!(command, Command::StartKernel) {
+        return start_kernel_process(worker);
+    }
+    if matches!(command, Command::StopKernel) {
+        return stop_kernel_process(worker);
     }
     // The kernel now has fresh measurements for the nodes that were tested, so
     // the slower provider cadence is skipped for the refresh that follows: what
@@ -628,6 +644,8 @@ fn execute(worker: &mut Worker, command: &Command) -> Option<String> {
         return match command {
             Command::StopKernelElevated => stop_kernel_elevated(worker),
             Command::ForceRestartKernel => force_restart_kernel(worker),
+            // Handled before the client is borrowed: neither needs one.
+            Command::StartKernel | Command::StopKernel => None,
             Command::Refresh => None,
             _ => Some(i18n::t().error_controller_unset.to_string()),
         };
@@ -687,7 +705,7 @@ fn execute(worker: &mut Worker, command: &Command) -> Option<String> {
         }
         // Handled before this point, so that the client can be replaced while it
         // happens.
-        Command::RestartKernel => Ok(()),
+        Command::RestartKernel | Command::StartKernel | Command::StopKernel => Ok(()),
         // Process work, not a controller call.
         Command::ForceRestartKernel => return force_restart_kernel(worker),
     };
@@ -757,6 +775,134 @@ fn forget_kernel_process(worker: &Worker) {
     let _ = state::take_kernel_child(worker.kernel);
 }
 
+/// Forget everything that described the kernel that has just stopped: the PID and
+/// the handle refer to no process now, and the controller was resolved against a
+/// kernel that is gone. Keeping the client would make every refresh report the
+/// deliberate stop as "controller unreachable", because `Snapshot::error` prefers
+/// the controller's error over the action's.
+fn forget_stopped_kernel(worker: &mut Worker) {
+    forget_kernel_process(worker);
+    worker.client = None;
+    worker.version.clear();
+    worker.providers = Providers::default();
+    worker.providers_at = None;
+}
+
+/// Whether the process behind a kernel is still running: the direct evidence a
+/// stop is judged by, instead of what a kill loop reported.
+fn kernel_still_running(pid: u32) -> bool {
+    proc::list_mihomo().iter().any(|process| process.pid == pid)
+}
+
+/// Start the kernel `tray.yml` describes, when none is running.
+///
+/// The counterpart of "stop kernel": `mihomo.auto_start` is consulted once, when
+/// the worker starts, so without a start entry a stop would be a one-way trip
+/// while the tray is alive. The arguments come from `tray.yml` rather than from
+/// the process that was stopped — that is what makes this a start of the
+/// program's own — and it is also why an elevated kernel cannot come back
+/// elevated: its token went with the process, so TUN has to be enabled again.
+fn start_kernel_process(worker: &mut Worker) -> Option<String> {
+    // A kernel that appeared between the menu being built and the click would be
+    // bound to the same ports: refuse rather than start a second one.
+    if !proc::list_mihomo().is_empty() {
+        return Some(i18n::t().error_kernel_already_running.to_string());
+    }
+    let Some(path) = state::kernel_path(worker.kernel) else {
+        return Some(i18n::t().error_no_kernel_path.to_string());
+    };
+    let args = match discover::launch_args(worker.settings, Some(&path)) {
+        Ok(args) => args,
+        Err(error) => return Some(error),
+    };
+    show_note(
+        worker.state,
+        worker.hwnd,
+        Some(i18n::t().status_starting_kernel.to_string()),
+    );
+    let child = match proc::start(&path, &args) {
+        Ok(child) => child,
+        Err(error) => {
+            show_note(worker.state, worker.hwnd, None);
+            return Some(error);
+        }
+    };
+    // The new process is not the kernel that was stopped, so the recorded PID
+    // describes nothing any more.
+    state::write_kernel_pid(worker.state, None);
+    state::write_kernel_child(worker.kernel, child);
+    let result = adopt_new_kernel(worker, &i18n::t().error_start_kernel_silent);
+    show_note(worker.state, worker.hwnd, None);
+    result
+}
+
+/// Stop the kernel this program is responsible for, and stay in the tray.
+///
+/// The kernel is identified the way "force restart" identifies it: the PID the
+/// elevated helper reported, then the configured image, then a process whose
+/// image cannot be read at all. The last kind proves nothing, so ending it is
+/// confirmed; the first two are ours. An elevated kernel can only be ended by the
+/// helper, so that is the fallback when this process is refused.
+fn stop_kernel_process(worker: &mut Worker) -> Option<String> {
+    let known = state::kernel_path(worker.kernel);
+    let Some(picked) = pick_running_kernel(worker, known.as_deref()) else {
+        return Some(i18n::t().error_no_matching_kernel.to_string());
+    };
+    if !kernel_is_ours(worker, &picked, known.as_deref())
+        && !confirm_foreign_end(worker, &picked, &i18n::t().menu_stop_kernel, |path, pid| {
+            i18n::t().confirm_stop_kernel(path, pid)
+        })
+    {
+        return None;
+    }
+    show_note(
+        worker.state,
+        worker.hwnd,
+        Some(i18n::t().status_stopping_kernel.to_string()),
+    );
+    let outcome = match proc::stop_kernel(Some(picked.pid), &picked.path) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            show_note(worker.state, worker.hwnd, None);
+            return Some(error);
+        }
+    };
+    // Refusal is what an elevated kernel looks like from here; the helper is the
+    // only process that can end it, and it is asked even though the local stop
+    // reported nothing else wrong.
+    if kernel_still_running(picked.pid) && (picked.denied || outcome.denied > 0) {
+        show_note(
+            worker.state,
+            worker.hwnd,
+            Some(i18n::t().status_elevating_stop.to_string()),
+        );
+        let elevated =
+            win::elevate::run_self_elevated(&win::elevate::kernel_stop_params(picked.pid));
+        let code = match elevated {
+            Ok(code) => code,
+            Err(error) => {
+                show_note(worker.state, worker.hwnd, None);
+                return Some(error);
+            }
+        };
+        // `HELPER_NOT_STOPPED` means the helper found no kernel of ours; the
+        // presence check below is what tells that apart from a failed stop.
+        if code < 0 && code != proc::HELPER_NOT_STOPPED {
+            show_note(worker.state, worker.hwnd, None);
+            return Some(helper_failure(code));
+        }
+    }
+    // The direct evidence, never the stop report: a `stopped > 0` count has said
+    // "stopped" about a kernel that was still running (ROADMAP, constraint 11).
+    let remaining = kernel_still_running(picked.pid);
+    show_note(worker.state, worker.hwnd, None);
+    if remaining {
+        return Some(i18n::t().error_kernel_not_stopped.to_string());
+    }
+    forget_stopped_kernel(worker);
+    None
+}
+
 /// Stop the running kernel and start the one `tray.yml` describes.
 ///
 /// This is the answer to "the kernel that is running is not the one this program
@@ -778,22 +924,19 @@ fn force_restart_kernel(worker: &mut Worker) -> Option<String> {
     let Some(path) = state::kernel_path(worker.kernel) else {
         return Some(i18n::t().error_no_kernel_path.to_string());
     };
-    let running = proc::list_mihomo();
-    let recorded = state::read(worker.state).kernel_pid;
-    let Some(picked) = pick_kernel(&running, recorded, Some(path.as_path()))
-        .and_then(|pid| running.iter().find(|process| process.pid == pid))
-    else {
+    let Some(picked) = pick_running_kernel(worker, Some(path.as_path())) else {
         // The entry is only clickable while a kernel is running: this is the race
         // between that and the click.
         return Some(i18n::t().error_no_matching_kernel.to_string());
     };
-    // An unreadable image proves nothing either way — it is what a kernel with more
-    // rights looks like from here — so such a kernel is never treated as ours.
-    // The PID the elevated helper reported, or an image this program would start:
-    // either way the kernel is ours, and ending it needs no question.
-    let ours =
-        recorded == Some(picked.pid) || (!picked.denied && proc::same_image(&picked.path, &path));
-    if !ours && !confirm_foreign_kernel(worker, picked) {
+    if !kernel_is_ours(worker, &picked, Some(path.as_path()))
+        && !confirm_foreign_end(
+            worker,
+            &picked,
+            &i18n::t().menu_force_restart_kernel,
+            |image, pid| i18n::t().confirm_force_restart(image, pid),
+        )
+    {
         // Saying no is not a failure: nothing happened, and the menu goes on
         // showing the kernel that is still running.
         return None;
@@ -803,7 +946,7 @@ fn force_restart_kernel(worker: &mut Worker) -> Option<String> {
         worker.hwnd,
         Some(i18n::t().status_force_restarting.to_string()),
     );
-    let outcome = replace_kernel(worker, &path, picked);
+    let outcome = replace_kernel(worker, &path, &picked);
     show_note(worker.state, worker.hwnd, None);
     outcome
 }
@@ -833,10 +976,7 @@ fn replace_kernel(worker: &mut Worker, path: &Path, picked: &proc::Process) -> O
     }
     // A kernel that survived a stop which looked successful would end up next to
     // the replacement, both of them bound to the same ports.
-    if proc::list_mihomo()
-        .iter()
-        .any(|process| process.pid == picked.pid)
-    {
+    if kernel_still_running(picked.pid) {
         return Some(i18n::t().error_kernel_still_running.to_string());
     }
     // The process is gone, so what was recorded for it is not evidence about the
@@ -846,7 +986,7 @@ fn replace_kernel(worker: &mut Worker, path: &Path, picked: &proc::Process) -> O
         Ok(child) => state::write_kernel_child(worker.kernel, child),
         Err(error) => return Some(error),
     }
-    adopt_new_kernel(worker)
+    adopt_new_kernel(worker, &i18n::t().error_restart_kernel_silent)
 }
 
 /// Have the elevated helper do both halves of the replacement.
@@ -871,7 +1011,7 @@ fn elevate_replacement(worker: &mut Worker, pid: u32, args: &[String]) -> Option
     // cannot be read from here, so the PID is the identity this process keeps.
     forget_kernel_process(worker);
     state::write_kernel_pid(worker.state, (code > 0).then_some(code as u32));
-    adopt_new_kernel(worker)
+    adopt_new_kernel(worker, &i18n::t().error_restart_kernel_silent)
 }
 
 /// Talk to the kernel that is running now: resolve the controller from it, and wait
@@ -881,7 +1021,10 @@ fn elevate_replacement(worker: &mut Worker, pid: u32, args: &[String]) -> Option
 /// now, so the controller comes from `tray.yml` and from the kernel itself. A
 /// controller the new kernel does not serve must not be kept: it belonged to the
 /// kernel that was just replaced.
-fn adopt_new_kernel(worker: &mut Worker) -> Option<String> {
+///
+/// `silent` is the report for "started but did not answer": a restart and a manual
+/// start are the same wait but not the same sentence.
+fn adopt_new_kernel(worker: &mut Worker, silent: &str) -> Option<String> {
     // A replacement may be how a new binary is picked up, and it is certainly a
     // kernel with its own subscriptions: neither the version nor the providers
     // read from the old one describe this one.
@@ -901,12 +1044,19 @@ fn adopt_new_kernel(worker: &mut Worker) -> Option<String> {
     if wait_for_controller(worker.client.as_ref()) {
         None
     } else {
-        Some(i18n::t().error_restart_kernel_silent.to_string())
+        Some(silent.to_string())
     }
 }
 
-/// Ask before a kernel this program did not start is ended.
-fn confirm_foreign_kernel(worker: &Worker, process: &proc::Process) -> bool {
+/// Ask before a kernel this program did not start is ended. `title` names the
+/// action and `question` is rendered against the image — or the words that stand
+/// in for one that could not be read — and the PID.
+fn confirm_foreign_end(
+    worker: &Worker,
+    process: &proc::Process,
+    title: &str,
+    question: impl Fn(&str, &str) -> String,
+) -> bool {
     let messages = i18n::t();
     // There is no path to name for a process whose image could not be read, and
     // saying so is more honest than an empty path in the question.
@@ -917,8 +1067,8 @@ fn confirm_foreign_kernel(worker: &Worker, process: &proc::Process) -> bool {
     };
     win::confirm(
         worker.hwnd as HWND,
-        &messages.menu_force_restart_kernel,
-        &messages.confirm_force_restart(&path, &process.pid.to_string()),
+        title,
+        &question(&path, &process.pid.to_string()),
     )
 }
 
@@ -1071,14 +1221,29 @@ fn pick_kernel(
         })
 }
 
+/// The kernel this program is responsible for right now, as a process snapshot.
+///
+/// `known` is the path discovery recorded at startup; `None` still lets
+/// [`pick_kernel`] fall back to a recorded PID or an unreadable kernel.
+fn pick_running_kernel(worker: &Worker, known: Option<&Path>) -> Option<proc::Process> {
+    let running = proc::list_mihomo();
+    let recorded = state::read(worker.state).kernel_pid;
+    pick_kernel(&running, recorded, known)
+        .and_then(|pid| running.into_iter().find(|process| process.pid == pid))
+}
+
+/// Whether a running kernel is one this program may end without asking: the PID
+/// the elevated helper reported, or an image this program would start. An image
+/// that cannot be read proves neither, so such a kernel is not ours.
+fn kernel_is_ours(worker: &Worker, picked: &proc::Process, known: Option<&Path>) -> bool {
+    state::read(worker.state).kernel_pid == Some(picked.pid)
+        || (!picked.denied && known.is_some_and(|path| proc::same_image(&picked.path, path)))
+}
+
 /// The kernel this program is responsible for right now.
 fn our_kernel(worker: &Worker) -> Option<u32> {
     let path = state::kernel_path(worker.kernel);
-    pick_kernel(
-        &proc::list_mihomo(),
-        state::read(worker.state).kernel_pid,
-        path.as_deref(),
-    )
+    pick_running_kernel(worker, path.as_deref()).map(|process| process.pid)
 }
 
 /// Wait, bounded, for a kernel that was just restarted to answer again.
@@ -1361,6 +1526,49 @@ mod tests {
             "the providers read from the old kernel are not this kernel's"
         );
         assert!(worker.client.is_some(), "the controller stays usable");
+    }
+
+    #[test]
+    fn stopping_the_kernel_forgets_its_process_and_controller() {
+        let address = spawn_controller();
+        let settings = Settings {
+            controller_address: address.clone(),
+            ..Settings::default()
+        };
+        let state = state::shared();
+        let kernel = state::kernel_slot();
+        state::write_kernel_pid(&state, Some(4321));
+        let child = proc::KernelChild::adopt(
+            std::process::Command::new("cmd")
+                .args(["/c", "exit"])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .expect("start a stand-in for the kernel process"),
+        );
+        state::write_kernel_child(&kernel, child);
+        let mut worker = Worker {
+            client: Some(Client::new(&address, "", 2000).expect("client")),
+            settings: &settings,
+            state: &state,
+            hwnd: 0,
+            kernel: &kernel,
+            version: "mihomo v1.19.31".to_string(),
+            providers: Providers::default(),
+            providers_at: Some(Instant::now()),
+        };
+
+        forget_stopped_kernel(&mut worker);
+
+        // The kernel is gone: its PID and handle would make the exit path ask for
+        // administrator rights for nothing.
+        assert_eq!(state::read(&state).kernel_pid, None);
+        assert!(state::take_kernel_child(&kernel).is_none());
+        // The controller was resolved against the kernel that is gone. Keeping it
+        // would turn the deliberate stop into "controller unreachable" on every
+        // refresh.
+        assert!(worker.client.is_none());
+        assert!(worker.version.is_empty());
+        assert!(worker.providers_at.is_none());
     }
 
     #[test]

@@ -73,6 +73,8 @@ messages! {
     menu_open_config => "menu.open_config",
     menu_open_mihomo_config => "menu.open_mihomo_config",
     menu_close_connections => "menu.close_connections",
+    menu_start_kernel => "menu.start_kernel",
+    menu_stop_kernel => "menu.stop_kernel",
     menu_restart_kernel => "menu.restart_kernel",
     menu_force_restart_kernel => "menu.force_restart_kernel",
     menu_web_ui => "menu.web_ui",
@@ -100,6 +102,7 @@ messages! {
     status_kernel_silent => "status.kernel_silent",
     status_restarting_kernel => "status.restarting_kernel",
     status_force_restarting => "status.force_restarting",
+    status_stopping_kernel => "status.stopping_kernel",
     status_elevating_kernel => "status.elevating_kernel",
     status_elevating_stop => "status.elevating_stop",
     status_speed_testing_tpl => "status.speed_testing",
@@ -126,6 +129,9 @@ messages! {
     error_window_create_tpl => "error.window_create",
     error_no_kernel_path => "error.no_kernel_path",
     error_no_matching_kernel => "error.no_matching_kernel",
+    error_kernel_already_running => "error.kernel_already_running",
+    error_kernel_not_stopped => "error.kernel_not_stopped",
+    error_start_kernel_silent => "error.start_kernel_silent",
     error_spawn_worker_tpl => "error.spawn_worker",
     error_controller_unreachable_tpl => "error.controller_unreachable",
     error_winhttp_open => "error.winhttp_open",
@@ -150,6 +156,7 @@ messages! {
 
     // Questions asked before something that cannot be undone.
     confirm_force_restart_tpl => "confirm.force_restart",
+    confirm_stop_kernel_tpl => "confirm.stop_kernel",
     confirm_image_unreadable => "confirm.image_unreadable",
     error_kernel_args => "error.kernel_args",
     error_message_window => "error.message_window",
@@ -296,6 +303,16 @@ impl Messages {
     pub fn confirm_force_restart(&self, path: &str, pid: &str) -> String {
         self.fill(
             &self.confirm_force_restart_tpl,
+            &[("path", path), ("pid", pid)],
+        )
+    }
+
+    /// The question before a kernel this program did not start is stopped. The
+    /// tray keeps running, which is the one thing this asks that a restart does
+    /// not have to say.
+    pub fn confirm_stop_kernel(&self, path: &str, pid: &str) -> String {
+        self.fill(
+            &self.confirm_stop_kernel_tpl,
             &[("path", path), ("pid", pid)],
         )
     }
@@ -477,6 +494,8 @@ static ZH_CN: Messages = Messages {
     menu_open_config: Cow::Borrowed("打开配置文件"),
     menu_open_mihomo_config: Cow::Borrowed("打开 mihomo 配置文件"),
     menu_close_connections: Cow::Borrowed("关闭所有连接"),
+    menu_start_kernel: Cow::Borrowed("启动内核"),
+    menu_stop_kernel: Cow::Borrowed("停止内核"),
     menu_restart_kernel: Cow::Borrowed("重启内核"),
     menu_force_restart_kernel: Cow::Borrowed("强制重启内核"),
     menu_web_ui: Cow::Borrowed("打开 Web 面板"),
@@ -503,6 +522,7 @@ static ZH_CN: Messages = Messages {
     status_kernel_silent: Cow::Borrowed("内核尚未应答，仍在等待"),
     status_restarting_kernel: Cow::Borrowed("正在重启内核…"),
     status_force_restarting: Cow::Borrowed("正在停止内核，并按 tray.yml 重新启动…"),
+    status_stopping_kernel: Cow::Borrowed("正在停止内核…"),
     status_elevating_kernel: Cow::Borrowed("正在以管理员身份重启内核…"),
     status_elevating_stop: Cow::Borrowed("正在以管理员权限停止内核…"),
     status_speed_testing_tpl: Cow::Borrowed("正在测速 {group}…"),
@@ -542,6 +562,9 @@ static ZH_CN: Messages = Messages {
     error_window_create_tpl: Cow::Borrowed("启动失败: {error}"),
     error_no_kernel_path: Cow::Borrowed("未找到 mihomo.exe 路径，无法确认要停止的进程"),
     error_no_matching_kernel: Cow::Borrowed("未找到与本程序配置匹配的 mihomo 进程"),
+    error_kernel_already_running: Cow::Borrowed("已有内核在运行，未再启动一个"),
+    error_kernel_not_stopped: Cow::Borrowed("内核没有停下来"),
+    error_start_kernel_silent: Cow::Borrowed("内核启动后没有应答"),
     error_spawn_worker_tpl: Cow::Borrowed("无法启动轮询线程: {error}"),
     error_controller_unreachable_tpl: Cow::Borrowed("控制器 {address} 不可达: {error}"),
     error_winhttp_open: Cow::Borrowed("WinHttpOpen 失败"),
@@ -575,6 +598,9 @@ static ZH_CN: Messages = Messages {
     confirm_force_restart_tpl: Cow::Borrowed(
         "将停止内核 {path}（PID {pid}），并按 tray.yml 重新启动这个程序自己的内核。继续吗？",
     ),
+    confirm_stop_kernel_tpl: Cow::Borrowed(
+        "将停止内核 {path}（PID {pid}），本程序会继续运行。继续吗？",
+    ),
     error_restart_kernel_silent: Cow::Borrowed("内核重启后没有应答"),
     error_kernel_still_running: Cow::Borrowed("内核没有停下来，没有按 tray.yml 启动新的内核"),
     confirm_image_unreadable: Cow::Borrowed("（映像无法读取）"),
@@ -602,6 +628,8 @@ static EN_US: Messages = Messages {
     menu_open_config: Cow::Borrowed("Open config file"),
     menu_open_mihomo_config: Cow::Borrowed("Open mihomo config file"),
     menu_close_connections: Cow::Borrowed("Close all connections"),
+    menu_start_kernel: Cow::Borrowed("Start kernel"),
+    menu_stop_kernel: Cow::Borrowed("Stop kernel"),
     menu_restart_kernel: Cow::Borrowed("Restart kernel"),
     menu_force_restart_kernel: Cow::Borrowed("Force restart kernel"),
     menu_web_ui: Cow::Borrowed("Open web dashboard"),
@@ -630,6 +658,7 @@ static EN_US: Messages = Messages {
     status_kernel_silent: Cow::Borrowed("The kernel has not answered yet; still waiting"),
     status_restarting_kernel: Cow::Borrowed("Restarting the kernel…"),
     status_force_restarting: Cow::Borrowed("Stopping the kernel and starting it from tray.yml…"),
+    status_stopping_kernel: Cow::Borrowed("Stopping the kernel…"),
     status_elevating_kernel: Cow::Borrowed("Restarting the kernel as administrator…"),
     status_elevating_stop: Cow::Borrowed("Stopping the kernel as administrator…"),
     status_speed_testing_tpl: Cow::Borrowed("Speed-testing {group}…"),
@@ -677,6 +706,11 @@ static EN_US: Messages = Messages {
     error_no_matching_kernel: Cow::Borrowed(
         "No mihomo process matches this program's configuration",
     ),
+    error_kernel_already_running: Cow::Borrowed(
+        "A kernel is already running, so a second one was not started",
+    ),
+    error_kernel_not_stopped: Cow::Borrowed("The kernel did not stop"),
+    error_start_kernel_silent: Cow::Borrowed("The kernel did not answer after it was started"),
     error_spawn_worker_tpl: Cow::Borrowed("Failed to start the polling thread: {error}"),
     error_controller_unreachable_tpl: Cow::Borrowed("Controller {address} unreachable: {error}"),
     error_winhttp_open: Cow::Borrowed("WinHttpOpen failed"),
@@ -722,6 +756,9 @@ static EN_US: Messages = Messages {
     confirm_force_restart_tpl: Cow::Borrowed(
         "This stops the kernel {path} (PID {pid}) and starts the one this program \
                  starts from tray.yml. Continue?",
+    ),
+    confirm_stop_kernel_tpl: Cow::Borrowed(
+        "This stops the kernel {path} (PID {pid}); this program keeps running. Continue?",
     ),
     confirm_image_unreadable: Cow::Borrowed("(image cannot be read)"),
 };

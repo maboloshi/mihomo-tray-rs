@@ -37,6 +37,8 @@ menu:
   open_config: Open config file
   open_mihomo_config: Open mihomo config file
   close_connections: Close all connections
+  start_kernel: Start kernel
+  stop_kernel: Stop kernel
   restart_kernel: Restart kernel
   force_restart_kernel: Force restart kernel
   web_ui: Open web dashboard
@@ -64,6 +66,7 @@ status:
   kernel_silent: The kernel has not answered yet; still waiting
   restarting_kernel: Restarting the kernel…
   force_restarting: Stopping the kernel and starting it from tray.yml…
+  stopping_kernel: Stopping the kernel…
   elevating_kernel: Restarting the kernel as administrator…
   elevating_stop: Stopping the kernel as administrator…
   speed_testing: Speed-testing {group}…
@@ -94,6 +97,9 @@ error:
   window_create: "Startup failed: {error}"
   no_kernel_path: No mihomo.exe path is known, cannot tell which process to stop
   no_matching_kernel: No mihomo process matches this program's configuration
+  kernel_already_running: A kernel is already running, so a second one was not started
+  kernel_not_stopped: The kernel did not stop
+  start_kernel_silent: The kernel did not answer after it was started
   spawn_worker: "Failed to start the polling thread: {error}"
   controller_unreachable: "Controller {address} unreachable: {error}"
   winhttp_open: WinHttpOpen failed
@@ -118,6 +124,7 @@ error:
 
 confirm:
   force_restart: This stops the kernel {path} (PID {pid}) and starts the one this program starts from tray.yml. Continue?
+  stop_kernel: This stops the kernel {path} (PID {pid}); this program keeps running. Continue?
   image_unreadable: (image cannot be read)
 
 error:
