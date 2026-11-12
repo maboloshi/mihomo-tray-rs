@@ -8,6 +8,8 @@
 |---|---|---|---|
 | **重启内核** | 让当前内核进程重启一次（清内部状态、换二进制、配置大改） | mihomo API `POST /restart` | 控制器可达（要 secret） |
 | **重载配置** | 原地重读配置文件，不换进程 | `PUT /configs?force=true`（**已实现**为菜单「重载配置」） | 同上 |
+| **停止内核** | 结束当前内核，本程序继续运行（2026-11 追加） | `pick_kernel` + `proc::stop_kernel`；提权内核经 `--kernel-stop-elevated` | 有一个能认出来的内核；提权内核要 UAC |
+| **启动内核** | 按 `tray.yml` 拉起内核（2026-11 追加） | `discover::launch_args` + `proc::start`，再重新解析控制器 | 当前没有内核在跑；提权内核停掉后只能以普通权限回来 |
 | **强制重启** | 停掉当前内核，按 `tray.yml` 重新拉起（"收养"别人的内核） | 我们自己停 + `discover::launch_args`；提权时经 `--kernel-replace-elevated` | 停别人的内核要用户确认；提权内核要 UAC |
 
 菜单里加「重启内核」走 API；「强制重启」是**另一个**动作，独立菜单项、独立确认。
@@ -77,7 +79,7 @@
 - `src/app.rs`：`Command::ForceRestartKernel` + `force_restart_kernel()` / `replace_kernel()`（本地"停 + 起"）/ `elevate_replacement()`（交提权副本）/ `adopt_new_kernel()`（重解析 + 等应答）/ `confirm_foreign_kernel()`。
 - `src/win/mod.rs`：`confirm()`（Yes/No，默认「否」；在 worker 线程上弹，与 UAC 一样不占用 UI 线程）。
 - `src/mihomo/proc.rs` + `src/main.rs` + `src/win/elevate.rs`：`--kernel-replace-elevated <pid> <参数…>` 副本（映像自己从 PID 读，参数收托盘的）、`kernel_replace_params()`、`proc::quoted_args()`（`ShellExecuteExW` 只能收一个字符串，所以参数的边界要靠引用往返）。
-- `src/win/menu.rs`：「更多」子菜单（`重载配置` / `重启内核` / `强制重启内核`）；子菜单在"有控制器**或**有内核在跑"时可展开，项级灰显各按自己的条件。（2026-10 追加 `打开配置文件` / `打开 mihomo 配置文件` 两项后，子菜单改为**恒可展开**：这两项既不需要控制器也不需要内核。）
+- `src/win/menu.rs`：「更多」子菜单（`重载配置` / `重启内核` / `强制重启内核`）；子菜单在"有控制器**或**有内核在跑"时可展开，项级灰显各按自己的条件。（2026-10 追加 `打开配置文件` / `打开 mihomo 配置文件` 两项后，子菜单改为**恒可展开**：这两项既不需要控制器也不需要内核。2026-11 追加 `启动内核` / `停止内核`：按 `kernel_running` 各自灰显，同样不需要控制器。）
 - `src/i18n.rs`：菜单项、状态注记、失败文案、确认框（改文案在 `messages!` 列表与 zh/en 两张表里加一行；带占位符的模板配一个 `impl Messages` 里的渲染方法，单测盯着键与占位符一一对应；`lang/en-US.yml` 由 `build.rs` 从 `EN_US` 表自动重写，不用手工同步）。
 - `README.md`（特性/已知行为）、`docs/DESIGN.md`（§3、§5、§8）、本文档。
 - 测试（+3，共 71 个）：`api.rs` 用本地假控制器断言 `POST /restart` 的 method/path；`app.rs` 用一个**常驻**假控制器跑完整重启流程（清 PID/句柄、替换 client、清 version —— `api.rs` 那个单发假服务器演不了这个）；`menu.rs` 断言「更多」的内容与两档灰显。
@@ -113,13 +115,32 @@
 ## 7. 验收
 
 - 自动化：`cargo fmt --check`、`cargo clippy --release --all-targets`、`cargo test --release`（71 个，原 68 +3）。
-- 真机（**待人工过一遍**）：① 普通内核重启（PID 变、设置不变、亚秒级恢复）；② 提权内核重启后**仍提权**（TUN 仍生效）；③ 无控制器时「重启内核」灰显、而「强制重启内核」仍可用；④ 强制重启：让 `tray.yml` 指向另一份配置，确认重启后设置随 `tray.yml` 生效；⑤ 让别的启动器拉起内核（映像不同）→ 弹确认框、选「否」时什么都不发生；⑥ 提权内核的强制重启走一次 UAC，UAC 后 TUN 仍生效。
+- 真机（**待人工过一遍**）：① 普通内核重启（PID 变、设置不变、亚秒级恢复）；② 提权内核重启后**仍提权**（TUN 仍生效）；③ 无控制器时「重启内核」灰显、而「强制重启内核」仍可用；④ 强制重启：让 `tray.yml` 指向另一份配置，确认重启后设置随 `tray.yml` 生效；⑤ 让别的启动器拉起内核（映像不同）→ 弹确认框、选「否」时什么都不发生；⑥ 提权内核的强制重启走一次 UAC，UAC 后 TUN 仍生效；⑦ 停止/启动：普通内核停止后状态变「未运行」、只有「启动内核」可点，再启动后 PID 变化且控制器恢复；提权内核停止走 UAC，再启动后 TUN 为关。
 - 需要人工重截：`docs/assets/app-menu-light.png`（菜单结构变了两处：根菜单少了「重载配置」、多了「更多」）。
 
 ## 8. 本次落地信息（给下一次会话）
-
 - 起点：`main` @ `68dbf20`（文档里原来的 `9e98c14` 已过期）。
 - 落地：**已在 `main` 上**（`--ff-only`，主线 tip `4fe2dc7`，分支 `feat/restart-kernel` 与 worktree `.worktrees/restart-kernel` 已清理）。六个提交：client 改 owned → 「更多」子菜单 → `重启内核` → `强制重启`（本地路径）→ 提权替换副本 → 文档。
 - 提交前必过：三件套 + 本仓库 `rust-deterministic-gate` 的本地闭环（fmt/clippy 输出不回传）。
 - 下一轮若继续改这块：从**当前主线 tip** 开新 worktree（不要复用已删除的分支名）；本仓库主线要求线性历史，`merge --ff-only`，后落地者负责 rebase。
 - 必读：`src/app.rs`（worker / `Command` / `refresh` / `stop_kernel` / `restart_kernel` / `force_restart_kernel`）、`src/mihomo/api.rs`、`src/mihomo/discover.rs`、`src/mihomo/proc.rs`、`docs/DESIGN.md` §3/§5/§8、`docs/ROADMAP.md`（硬约束 9 是提权路径的红线）。
+
+## 9. 停止/启动内核（2026-11 追加）
+
+**为什么两个一起加**：`mihomo.auto_start` 只在 worker 启动时判断一次（`startup`），poll 循环不拉内核。只加停止 = 停掉后托盘还活着却无法再启动。配对后菜单按 `kernel_running` 各自灰显。
+
+**停止**（`stop_kernel_process`）：
+
+- 身份与确认沿用强制重启：`pick_kernel`（记录 PID → 配置映像 → 读不出映像的进程）；只有"读不出映像"这一档会弹确认框（可能是别人的提权内核）。
+- 本地 `proc::stop_kernel(Some(pid), image)`；被拒（`denied > 0` 或映像不可读）才走 `--kernel-stop-elevated`，与退出路径共用 helper，但**不**发 `WM_EXIT`。
+- 结论只看 `list_mihomo` 里该 PID 还在不在（硬约束 11），不看 `stopped` 计数。
+- 成功后 `forget_stopped_kernel()`：清 PID/child、**清 `Worker.client`**、version、providers 缓存。不清 client 的后果很具体：每轮 refresh 都会把主动停止报成 "controller unreachable"（`Snapshot::error` 优先控制器错误）。
+- 不碰系统代理（与"退出并停止"一致）；停掉后代理仍指向死端口，这是用户可自行选择的后果。
+
+**启动**（`start_kernel_process`）：
+
+- 先确认没有内核在跑（防止端口冲突），路径取启动时记录的 `KernelSlot`，参数按 `discover::launch_args` 从 `tray.yml` 解析 —— 不是复制被停进程的 argv。
+- `proc::start` → 记录 child、清 PID → `adopt_new_kernel` 重新解析控制器并等待（5 s）。
+- **提权回不来**：提权令牌随进程消失；start helper 需要运行中 PID 读映像/argv，硬约束 9 又禁止调用方传映像路径，所以停止提权内核后再启动必然是普通权限实例，TUN 要重新开（再走一次 UAC）。
+
+**真机复核（待）**：普通内核 停止 → 状态"未运行"、只有「启动内核」可点 → 启动 → PID 变化、控制器恢复、模式/端口不变；提权内核 停止走 UAC，再启动后 TUN 为关。
