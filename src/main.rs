@@ -13,6 +13,14 @@ mod win;
 use app::App;
 
 fn main() {
+    // The tray has no text input. Without this, Windows injects the whole
+    // IME/TSF text-input stack into the process as soon as a window or message
+    // box appears, which pulls in modules such as SogouPY.ime and
+    // textinputframework.dll and costs tens of megabytes. It has to run before
+    // the first window -- including the single-instance notice -- is created.
+    win::disable_ime();
+    win::lower_memory_priority();
+
     // The elevated helper is a second process of this same executable: it runs
     // before the single-instance guard (which exists for the tray) and never
     // creates a window or an icon.

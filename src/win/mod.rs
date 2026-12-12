@@ -18,6 +18,10 @@ use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThreadId, MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_LOW,
+    ProcessMemoryPriority, SetProcessInformation, SetProcessWorkingSetSize,
+};
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETFOCUS,
     NIM_SETVERSION, NIN_SELECT, NINF_KEY, NOTIFYICON_VERSION_4, NOTIFYICONDATAW, Shell_NotifyIconW,
@@ -27,7 +31,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetMessageW, GetWindowLongPtrW, HICON, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW, TPM_NONOTIFY, TPM_RETURNCMD,
     TPM_RIGHTBUTTON, TPM_WORKAREA, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_CONTEXTMENU,
-    WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSW, WS_POPUP,
+    WM_DESTROY, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_SETTINGCHANGE, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WS_POPUP,
 };
 
 use crate::app::App;
@@ -44,6 +49,56 @@ const TRAY_ID: u32 = 1;
 /// exports `NIN_SELECT` and `NINF_KEY` but not the combination the shell
 /// documents as `NIN_KEYSELECT`, which is Enter specifically.
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
+
+#[link(name = "imm32")]
+unsafe extern "system" {
+    /// `TRUE` on success. Disables the IME/TSF stack for one thread; it must be
+    /// called before that thread creates its first top-level window.
+    fn ImmDisableIME(id_thread: u32) -> i32;
+}
+
+/// Keep the IME/TSF text-input stack out of this process.
+///
+/// The tray has no text-input control anywhere. But the moment a thread creates
+/// a window -- the hidden message window, a menu, or a `MessageBoxW` -- Windows
+/// is free to inject the full IME/TSF stack into the process, which is what
+/// pulls in `SogouPY.ime`, `textinputframework.dll` and tens of megabytes of
+/// private heap. Calling this before the first window keeps that out.
+///
+/// It only covers the calling thread, so every thread that may create a window
+/// must call it itself. Calling it again is harmless.
+pub fn disable_ime() {
+    unsafe {
+        ImmDisableIME(GetCurrentThreadId());
+    }
+}
+
+/// A tray is a background process: under memory pressure the kernel should
+/// reclaim its pages before those of the foreground app.
+pub fn lower_memory_priority() {
+    let info = MEMORY_PRIORITY_INFORMATION {
+        MemoryPriority: MEMORY_PRIORITY_LOW,
+    };
+    unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessMemoryPriority,
+            &info as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<MEMORY_PRIORITY_INFORMATION>() as u32,
+        );
+    }
+}
+
+/// Return resident pages to the OS after the only visible UI (the menu) closes.
+///
+/// This lowers the working set, not commit: the next menu or refresh pays a few
+/// page faults. It is deliberately not called periodically -- the worker polls
+/// the controller, and trimming underneath it would just cause churn.
+pub fn trim_working_set() {
+    unsafe {
+        SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
 
 /// Create the (never shown) window that owns the tray icon and receives menu
 /// commands. `app` must outlive the window.
@@ -65,7 +120,7 @@ pub fn create_message_window(app: *mut App) -> Result<HWND, String> {
         };
         RegisterClassW(&class);
         let hwnd = CreateWindowExW(
-            0,
+            WS_EX_TOOLWINDOW,
             class_name.as_ptr(),
             class_name.as_ptr(),
             WS_POPUP,
@@ -409,6 +464,9 @@ fn show_context_menu(app: *mut App, x: i32, y: i32, keyboard: bool) {
             (*app).dispatch(&action);
         }
         (*app).menu_open = false;
+        // The menu was the only visible UI. With it gone the process is back to
+        // tray-only, so hand its physical pages back until the next interaction.
+        trim_working_set();
     }
 }
 

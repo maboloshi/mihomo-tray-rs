@@ -529,6 +529,9 @@ fn spawn_worker(
         .name("mihomo-poll".into())
         .stack_size(256 * 1024)
         .spawn(move || {
+            // This thread shows confirmation boxes (`win::confirm`), so it needs
+            // the same IME opt-out as the UI thread.
+            win::disable_ime();
             let startup = startup(&kernel, &settings, &state, hwnd);
             let mut worker = Worker {
                 client: startup.client,
